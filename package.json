@@ -1,7 +1,7 @@
 {
   "name": "move-test-gen",
-  "version": "1.6.1",
-  "description": "Coverage checker + security linter for Sui Move \u2014 assert pairing, mutation testing, 10 lint rules (MOV-001\u2013013)",
+  "version": "1.6.2",
+  "description": "Coverage checker + security linter for Sui Move — assert pairing, mutation testing, every lint rule in rules/",
   "type": "module",
   "bin": {
     "move-test-gen": "scripts/check-coverage.mjs"
