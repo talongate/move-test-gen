@@ -70,11 +70,15 @@ jobs:
             const fs = require('fs');
             const f = 'examples/workflows/pr-gate.yml';
             const owner = 'talongate', repo = 'move-test-gen';
-            const re = new RegExp(owner + '/' + repo + '@([0-9a-f]{40})');
             const text = fs.readFileSync(f, 'utf8');
-            const m = text.match(re);
-            if (!m) throw new Error('no pinned SHA found to corrupt in ' + f);
-            fs.writeFileSync(f, text.replace(m[1], 'f'.repeat(40)));
+            const sha = text.match(new RegExp(owner + '/' + repo + '@([0-9a-f]{40})'));
+            if (sha) {
+              fs.writeFileSync(f, text.replace(sha[1], 'f'.repeat(40)));
+            } else {
+              const tag = text.match(new RegExp(owner + '/' + repo + '@(v\\d+\\.\\d+\\.\\d+)'));
+              if (!tag) throw new Error('no pin found to corrupt in ' + f);
+              fs.writeFileSync(f, text.replace(tag[1], 'v0.0.0'));
+            }
           "
           set +e
           node scripts/check-pins.mjs > /tmp/pin-check-out.txt 2>&1
