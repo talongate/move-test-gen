@@ -148,12 +148,16 @@ export function check(source, filename) {
     if (name === 'init' || name.includes('testing') || name.includes('destroy')) continue;
     if (name.startsWith('test_') || name.endsWith('_test')) continue;
 
-    // collect full parameter string (may span multiple lines)
+    // The parameter list starts after the function name. Starting at the
+    // first '(' on the line stops inside `public(package)` / `public(friend)`
+    // and the real parameters are never read.
     let paramStr = '';
     let depth = 0;
     let started = false;
+    const first = trimmed.slice(match.index + match[0].length);
     for (let j = i; j < Math.min(i + 10, lines.length); j++) {
-      for (const ch of lines[j]) {
+      const row = j === i ? first : lines[j];
+      for (const ch of row) {
         if (ch === '(') { depth++; started = true; }
         if (started && depth > 0) paramStr += ch;
         if (ch === ')') { depth--; if (started && depth === 0) break; }
