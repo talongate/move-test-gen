@@ -5,6 +5,17 @@ Notable changes per released tag. Dates are the tag's commit date.
 Generated from `git log` between tags — if an entry looks wrong, the commit
 history is the source of truth.
 
+## v1.6.2 — 2026-12-03
+
+These landed on main after v1.6.1 and had no release of their own.
+
+### Fixes
+
+- Long lines no longer make the linter quadratic. Verdicts are unchanged. (#91)
+- CI checks that every example pin matches the release tag. (#90)
+- The README, the action, and the skill no longer state a rule count. (#92)
+- CI's `actions/setup-node` is 7.1.0. (#93)
+
 ## v1.6.1 — 2026-09-10
 
 Accuracy and coverage patch — 43 commits from @HetCreep plus three security advisories.

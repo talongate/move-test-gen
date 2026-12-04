@@ -244,7 +244,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: talongate/move-test-gen@v1.6.1
+      - uses: talongate/move-test-gen@v1.6.2
         with:
           sources: sources
           tests: tests
