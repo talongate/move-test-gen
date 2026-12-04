@@ -160,9 +160,17 @@ function analyzeFn(fnLines, filename, findings) {
 
       // x == 0 only counts as a guard if this same line also aborts --
       // `if (x == 0) {}` (or any non-aborting body) checks nothing and must
-      // not silence a real division below it. Same reasoning.
-      const zeroGuard = text.match(/if\s*\(\s*(\w+)\s*== 0\s*\).*\b(abort|assert!\s*\(\s*false)\b/);
-      if (zeroGuard) checkedVars.add(zeroGuard[1]);
+      // not silence a real division below it. Search for the abort on its
+      // own. One `.*` between the `)` and `abort` retries every earlier
+      // `if (x == 0)` on a line that never aborts. The first such `if` is
+      // the match, and only that name is recorded.
+      const zeroGuard = text.match(/if\s*\(\s*(\w+)\s*== 0\s*\)/);
+      if (
+        zeroGuard &&
+        /\b(?:abort|assert!\s*\(\s*false)\b/.test(text.slice(zeroGuard.index + zeroGuard[0].length))
+      ) {
+        checkedVars.add(zeroGuard[1]);
+      }
     }
   }
 }

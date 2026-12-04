@@ -1,0 +1,5 @@
+{
+  "note": "MOV-012 reads parameters after public(package) and public(friend). MOV-003 still treats only the first if (x == 0) on a line as the guard, and a line of those checks finishes inside the same loose ceiling as the other long-line cases.",
+  "type": "script",
+  "script": "test.mjs"
+}
