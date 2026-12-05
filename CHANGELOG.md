@@ -5,6 +5,14 @@ Notable changes per released tag. Dates are the tag's commit date.
 Generated from `git log` between tags — if an entry looks wrong, the commit
 history is the source of truth.
 
+## v1.6.3 — 2026-12-05
+
+### Fixes
+
+- MOV-012 reads parameters on `public(package)` and `public(friend)`. The scan was starting at the visibility parenthesis. (#96)
+- MOV-003 scans a zero-guard once. A line of `if (x == 0)` stays linear, and the first guard on the line is still the only one counted. (#96)
+- `pin-sync` pins `actions/setup-node` at 7.1.0. (#94)
+
 ## v1.6.2 — 2026-12-03
 
 These landed on main after v1.6.1 and had no release of their own.
