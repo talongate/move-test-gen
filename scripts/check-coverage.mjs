@@ -45,30 +45,104 @@ function stripComment(line) {
   return line.trim();
 }
 
-function joinMultiline(lines, startIdx) {
-  // Join lines until parentheses balance, respecting string literals
-  let result = '';
+function readAssert(lines, i, j) {
   let depth = 0;
-  let started = false;
-  for (let i = startIdx; i < lines.length; i++) {
-    const clean = stripComment(lines[i]);
-    result += ' ' + clean;
-    let inStr = false;
-    let q = null;
-    for (let j = 0; j < clean.length; j++) {
-      const ch = clean[j];
+  let inStr = false;
+  let quote = '';
+  const commas = [];
+  let buf = '';
+  let closed = false;
+
+  while (i < lines.length) {
+    const row = lines[i];
+    while (j < row.length) {
+      const ch = row[j];
       if (inStr) {
-        if (ch === '\\') { j++; continue; }
-        if (ch === q) inStr = false;
-      } else {
-        if (ch === '"' || ch === "\'") { inStr = true; q = ch; }
-        if (ch === '(') { depth++; started = true; }
-        if (ch === ')') depth--;
+        if (ch === '\\') {
+          buf += ch;
+          j++;
+          if (j < row.length) { buf += row[j]; j++; }
+          continue;
+        }
+        if (ch === quote) inStr = false;
+        buf += ch;
+        j++;
+        continue;
       }
+      if (ch === '"' || ch === "'") {
+        inStr = true;
+        quote = ch;
+        buf += ch;
+        j++;
+        continue;
+      }
+      if (ch === '(') {
+        depth++;
+        buf += ch;
+        j++;
+        continue;
+      }
+      if (ch === ')') {
+        depth--;
+        j++;
+        if (depth === 0) { closed = true; break; }
+        buf += ch;
+        continue;
+      }
+      if (ch === ',' && depth === 1) commas.push(buf.length);
+      buf += ch;
+      j++;
     }
-    if (started && depth <= 0) break;
+    if (closed) break;
+    i++;
+    j = 0;
+    inStr = false;
+    buf += ' ';
   }
-  return result.trim();
+
+  let code = null;
+  if (closed) {
+    for (let n = commas.length - 1; n >= 0; n--) {
+      const tail = buf.slice(commas[n] + 1).replace(/,\s*$/, '');
+      const ids = tail.match(/\w+/g);
+      if (ids) { code = ids[ids.length - 1]; break; }
+    }
+  }
+  return { code, closed, i, j };
+}
+
+function assertSites(lines) {
+  const stripped = lines.map(stripComment);
+  const sites = [];
+  for (let i = 0; i < stripped.length; i++) {
+    const row = stripped[i];
+    let j = 0;
+    let inStr = false;
+    let quote = '';
+    while (j < row.length) {
+      const ch = row[j];
+      if (inStr) {
+        if (ch === '\\') { j += 2; continue; }
+        if (ch === quote) inStr = false;
+        j++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inStr = true; quote = ch; j++; continue; }
+      const boundary = j === 0 || !/\w/.test(row[j - 1]);
+      if (boundary && row.startsWith('assert!', j)) {
+        let k = j + 'assert!'.length;
+        while (k < row.length && /\s/.test(row[k])) k++;
+        if (row[k] !== '(') { j += 'assert!'.length; continue; }
+        const parsed = readAssert(stripped, i, k);
+        sites.push({ line: i + 1, code: parsed.closed ? parsed.code : null });
+        if (!parsed.closed || parsed.i !== i) break;
+        j = parsed.j;
+        continue;
+      }
+      j++;
+    }
+  }
+  return sites;
 }
 
 function extractAsserts(filePath) {
@@ -76,39 +150,25 @@ function extractAsserts(filePath) {
   const lines = content.split('\n');
   const asserts = [];
 
+  for (const site of assertSites(lines)) {
+    const line = lines[site.line - 1].trim();
+    // An assert! we can SEE but cannot READ is not an absent assert.
+    // Discarding it removed it from both sides of the ratio, so a file of
+    // unreadable asserts scored 100%. A trailing comma and a parenthesised
+    // code are both valid Move.
+    asserts.push({
+      file: filePath,
+      line: site.line,
+      code: site.code,
+      text: line,
+      type: site.code ? 'assert' : 'unparsed',
+    });
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
-
-    // skip full-line comments
     if (line.startsWith('//')) continue;
-
     const code = stripComment(line);
-
-    // detect assert! start — may span multiple lines
-    if (/assert!\s*\(/.test(code)) {
-      const full = joinMultiline(lines, i);
-      // tolerate a trailing comma and a parenthesised code - both valid Move,
-      // both previously dropped on the floor
-      const assertMatch = full.match(/assert!\s*\(.*,\s*\(?\s*(\w+)\s*\)?\s*,?\s*\)/);
-      if (!assertMatch) {
-        // An assert! we can SEE but cannot READ is not an absent assert.
-        // Discarding it removed it from both sides of the ratio, so a file of
-        // unreadable asserts scored 100%.
-        asserts.push({
-          file: filePath, line: i + 1, code: null, text: line, type: 'unparsed',
-        });
-      }
-      if (assertMatch) {
-        asserts.push({
-          file: filePath,
-          line: i + 1,
-          code: assertMatch[1],
-          text: line,
-          type: 'assert',
-        });
-      }
-    }
-
     // abort ERROR_CODE — handle module-qualified (take last segment after ::)
     const abortMatch = code.match(/\babort\s+(?:[\w:]*::)?(\w+)\b/);
     if (abortMatch) {

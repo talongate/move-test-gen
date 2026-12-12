@@ -1,7 +1,7 @@
 {
-  "note": "KNOWN LIMITATION pinned, not a bug: two asserts on one line -> greedy regex sees only the last (E2). If this case ever finds 2 asserts, the limitation was fixed - update README.",
-  "asserts": 1,
-  "covered": "1/1",
+  "note": "Two asserts on one line are both scored. assert!(a, E1); assert!(b, E2); covers E1 and E2.",
+  "asserts": 2,
+  "covered": "2/2",
   "exit": 0,
-  "stdout_contains": ["E2"]
+  "stdout_contains": ["E1", "E2"]
 }
