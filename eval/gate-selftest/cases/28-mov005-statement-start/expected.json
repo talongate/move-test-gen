@@ -1,0 +1,5 @@
+{
+  "note": "MOV-005 judges the statement a call belongs to, not its line. A call whose value goes nowhere fires once, at its own line, also inside a group after an operator or `!`; a `_` name throws the value away. A value that is bound, assigned, returned or passed on, or that guards an abort, return, break or continue, stays silent. Red first: on the line-based rule, 29 of the assertions fail.",
+  "type": "script",
+  "script": "test.mjs"
+}
