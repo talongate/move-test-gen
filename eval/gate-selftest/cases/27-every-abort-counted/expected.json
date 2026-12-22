@@ -1,0 +1,32 @@
+{
+  "note": "every abort site is counted, not only the first abort per line: two aborts on one line (braced and unbraced), the paren form abort(E), a code on the line after abort, an abort inside an assert's arguments, a module-qualified code (last segment), a string over two rows with an abort after its close. An assert inside a macro lambda on the same row is not a site of its own. A bare abort (no code, or followed by else) is not counted. A single quote is not a string opener in Move: a label's apostrophe leaves the line and block comments after it as comments, and a label inside an assert's arguments reads the assert's code. Strings, abort_code, aborts(), will_abort(), comments and a bare abort are not sites. Paired by the test: the base assert and abort of EOne only, so thirteen sites stay unpaired.",
+  "asserts": 15,
+  "covered": "2/15",
+  "exit": 1,
+  "stdout_contains": [
+    "abort EThree",
+    "abort EFour",
+    "abort EFive",
+    "abort ESix",
+    "abort ESeven",
+    "abort EEight",
+    "abort ETwelve",
+    "abort ESpan",
+    "abort EPath",
+    "assert EEleven",
+    "assert EFourteen",
+    "assert ENine",
+    "assert ELabelArg"
+  ],
+  "stdout_absent": [
+    "soon",
+    "EStr",
+    "ECommented",
+    "EBlock",
+    "EGone",
+    "EOld",
+    "abort else",
+    "will_abort",
+    "aborts("
+  ]
+}

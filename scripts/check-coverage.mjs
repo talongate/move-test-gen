@@ -28,24 +28,38 @@ import { filterByScope } from './scope-filter.mjs';
 import { walkDir } from './walk-dir.mjs';
 
 // ── helpers ──────────────────────────────────────────────────────────
-function stripComment(line) {
-  // Remove trailing // comment, but not inside string literals
-  let inString = false;
-  let quote = null;
-  for (let i = 0; i < line.length - 1; i++) {
-    const ch = line[i];
-    if (inString) {
-      if (ch === '\\') { i++; continue; } // skip escaped char
-      if (ch === quote) inString = false;
-    } else {
-      if (ch === '"' || ch === '\'') { inString = true; quote = ch; }
-      if (ch === '/' && line[i + 1] === '/' && !inString) return line.slice(0, i).trim();
-    }
-  }
-  return line.trim();
+// A Move string may span rows, so "in a string" carries across rows. A file
+// that ends inside a string is scanned one row at a time, so a stray quote cannot silence it.
+function commentFreeRows(lines) {
+  const carried = stripRows(lines, true);
+  if (!carried.openAtEnd) return { rows: carried.rows, carry: true };
+  return { rows: stripRows(lines, false).rows, carry: false };
 }
 
-function readAssert(lines, i, j) {
+// Rows without their trailing `//` comment; `carry` keeps a string open into the next row.
+function stripRows(lines, carry) {
+  let inStr = false;
+  const rows = lines.map((line) => {
+    if (!carry) inStr = false;
+    let end = line.length;
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c];
+      if (inStr) {
+        if (ch === '\\') c++; // skip the escaped char
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '/' && line[c + 1] === '/') {
+        end = c;
+        break;
+      }
+    }
+    return line.slice(0, end).trim();
+  });
+  return { rows, openAtEnd: inStr };
+}
+
+function readAssert(lines, i, j, carry) {
   let depth = 0;
   let inStr = false;
   let quote = '';
@@ -69,7 +83,7 @@ function readAssert(lines, i, j) {
         j++;
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if (ch === '"') {
         inStr = true;
         quote = ch;
         buf += ch;
@@ -96,7 +110,7 @@ function readAssert(lines, i, j) {
     if (closed) break;
     i++;
     j = 0;
-    inStr = false;
+    if (!carry) inStr = false;
     buf += ' ';
   }
 
@@ -111,36 +125,73 @@ function readAssert(lines, i, j) {
   return { code, closed, i, j };
 }
 
-function assertSites(lines) {
-  const stripped = lines.map(stripComment);
-  const sites = [];
-  for (let i = 0; i < stripped.length; i++) {
-    const row = stripped[i];
-    let j = 0;
-    let inStr = false;
-    let quote = '';
-    while (j < row.length) {
-      const ch = row[j];
-      if (inStr) {
-        if (ch === '\\') { j += 2; continue; }
-        if (ch === quote) inStr = false;
-        j++;
-        continue;
-      }
-      if (ch === '"' || ch === "'") { inStr = true; quote = ch; j++; continue; }
-      const boundary = j === 0 || !/\w/.test(row[j - 1]);
-      if (boundary && row.startsWith('assert!', j)) {
-        let k = j + 'assert!'.length;
-        while (k < row.length && /\s/.test(row[k])) k++;
-        if (row[k] !== '(') { j += 'assert!'.length; continue; }
-        const parsed = readAssert(stripped, i, k);
-        sites.push({ line: i + 1, code: parsed.closed ? parsed.code : null });
-        if (!parsed.closed || parsed.i !== i) break;
-        j = parsed.j;
-        continue;
-      }
-      j++;
+// The code of an `abort`: the first name after it, past whitespace and `(`,
+// possibly on a later line; a module path takes its last segment. Sticky
+// regex so a long run of aborts on one line stays linear.
+const ABORT_CODE = /(?:\w+::)*(\w+)/y;
+// Reserved words the compiler's at_start_of_exp refuses: after a bare `abort`,
+// one ends it (`if (c) abort else x`), so it is never the code.
+const NOT_AN_EXPRESSION_START = new Set([
+  'as', 'const', 'else', 'enum', 'for', 'friend', 'fun', 'let', 'module',
+  'mut', 'native', 'public', 'struct', 'type', 'use',
+]);
+function abortCode(rows, i, j) {
+  for (let r = i; r < rows.length; r++) {
+    const row = rows[r];
+    let k = r === i ? j : 0;
+    while (k < row.length && (/\s/.test(row[k]) || row[k] === '(')) k++;
+    if (k < row.length) {
+      ABORT_CODE.lastIndex = k;
+      const m = ABORT_CODE.exec(row);
+      if (!m || NOT_AN_EXPRESSION_START.has(m[1])) return null;
+      return m[1];
     }
+  }
+  return null;
+}
+
+// One scan yields every assert! and abort site outside strings and comments.
+// A bare `abort` (no code) yields nothing.
+function assertSites(lines) {
+  const { rows: stripped, carry } = commentFreeRows(lines);
+  const sites = [];
+  let i = 0;
+  let j = 0;
+  let inStr = false;
+  // Asserts before this column sit inside an assert already read: not sites.
+  let argsUntil = 0;
+  while (i < stripped.length) {
+    const row = stripped[i];
+    if (j >= row.length) { i++; j = 0; if (!carry) inStr = false; argsUntil = 0; continue; }
+    const ch = row[j];
+    if (inStr) {
+      if (ch === '\\') { j += 2; continue; }
+      if (ch === '"') inStr = false;
+      j++;
+      continue;
+    }
+    if (ch === '"') { inStr = true; j++; continue; }
+    const boundary = j === 0 || !/\w/.test(row[j - 1]);
+    if (boundary && j >= argsUntil && row.startsWith('assert!', j)) {
+      let k = j + 'assert!'.length;
+      while (k < row.length && /\s/.test(row[k])) k++;
+      if (row[k] !== '(') { j += 'assert!'.length; continue; }
+      const parsed = readAssert(stripped, i, k, carry);
+      sites.push({ kind: 'assert', line: i + 1, code: parsed.closed ? parsed.code : null });
+      // A call that does not close on this row leaves the rest of the row to scan.
+      // Later rows start at column 0.
+      argsUntil = parsed.closed && parsed.i === i ? parsed.j : row.length;
+      // The arguments are scanned on too: an abort inside them is a site as well.
+      j = k + 1;
+      continue;
+    }
+    if (boundary && row.startsWith('abort', j) && !/\w/.test(row[j + 'abort'.length] ?? '')) {
+      const code = abortCode(stripped, i, j + 'abort'.length);
+      if (code) sites.push({ kind: 'abort', line: i + 1, code });
+      j += 'abort'.length;
+      continue;
+    }
+    j++;
   }
   return sites;
 }
@@ -150,7 +201,9 @@ function extractAsserts(filePath) {
   const lines = content.split('\n');
   const asserts = [];
 
-  for (const site of assertSites(lines)) {
+  const sites = assertSites(lines);
+
+  for (const site of sites.filter(s => s.kind === 'assert')) {
     const line = lines[site.line - 1].trim();
     // An assert! we can SEE but cannot READ is not an absent assert.
     // Discarding it removed it from both sides of the ratio, so a file of
@@ -165,21 +218,14 @@ function extractAsserts(filePath) {
     });
   }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line.startsWith('//')) continue;
-    const code = stripComment(line);
-    // abort ERROR_CODE — handle module-qualified (take last segment after ::)
-    const abortMatch = code.match(/\babort\s+(?:[\w:]*::)?(\w+)\b/);
-    if (abortMatch) {
-      asserts.push({
-        file: filePath,
-        line: i + 1,
-        code: abortMatch[1],
-        text: line,
-        type: 'abort',
-      });
-    }
+  for (const site of sites.filter(s => s.kind === 'abort')) {
+    asserts.push({
+      file: filePath,
+      line: site.line,
+      code: site.code,
+      text: lines[site.line - 1].trim(),
+      type: 'abort',
+    });
   }
 
   return asserts;
@@ -189,13 +235,14 @@ function extractExpectedFailures(filePath) {
   const content = stripBlockComments(readFileSync(filePath, 'utf8'));
   const lines = content.split('\n');
   const failures = [];
+  const { rows } = commentFreeRows(lines);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
 
     // skip commented-out test annotations
     if (line.startsWith('//')) continue;
-    const src = stripComment(line);
+    const src = rows[i];
 
     // #[expected_failure(abort_code = module::ERROR_CODE)] or with location=
     // Match abort_code value, stop at comma or closing paren

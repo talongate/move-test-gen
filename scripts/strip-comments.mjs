@@ -31,7 +31,8 @@ function scan(text) {
       continue;
     }
     if (ch === '/' && next === '/') { inLineComment = true; result += ch; continue; }
-    if (ch === '"' || ch === '\'') { inString = true; quote = ch; result += ch; continue; }
+    // A `'` is never a quote in Move: it opens a block label (`break 'outer`).
+    if (ch === '"') { inString = true; quote = ch; result += ch; continue; }
     if (ch === '/' && next === '*') { inBlock = true; i++; result += '  '; continue; }
     result += ch;
   }
