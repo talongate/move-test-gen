@@ -150,10 +150,162 @@ function abortCode(rows, i, j) {
   return null;
 }
 
+// ── test-only code ───────────────────────────────────────────────────
+// A site inside a test-only item is marked, not dropped: the score leaves it
+// out, while --scope and --mutate still see it. Every helper here is linear.
+const TEST_ATTR_NAMES = new Set(['test_only', 'test', 'random_test']);
+
+// Index just past the string whose opening quote is at q. A string with no
+// closing quote ends at the row break when `carry` is false, as the row scan does.
+function skipString(text, q, carry) {
+  for (let i = q + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === '"') return i + 1;
+    if (!carry && ch === '\n') return i;
+  }
+  return text.length;
+}
+
+// Each `[`, `(` and `{` mapped to its closer, in one pass. Unmatched openers are absent.
+function pairClosers(text, carry) {
+  const closer = new Map();
+  const squares = [];
+  const rounds = [];
+  const braces = [];
+  for (let p = 0; p < text.length; p++) {
+    const ch = text[p];
+    if (ch === '"') { p = skipString(text, p, carry) - 1; continue; }
+    if (ch === '[') squares.push(p);
+    else if (ch === '(') rounds.push(p);
+    else if (ch === ')' && rounds.length) closer.set(rounds.pop(), p);
+    else if (ch === '{') braces.push(p);
+    else if (ch === ']' && squares.length) closer.set(squares.pop(), p);
+    else if (ch === '}' && braces.length) closer.set(braces.pop(), p);
+  }
+  return closer;
+}
+
+// The entries of an attribute body, split on the commas outside any bracket.
+function topLevelEntries(body) {
+  const entries = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of body) {
+    if (ch === ',' && depth === 0) { entries.push(cur.trim()); cur = ''; continue; }
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth--;
+    cur += ch;
+  }
+  entries.push(cur.trim());
+  return entries;
+}
+
+// A test attribute names one of its top-level entries as a test name, or
+// mode(...) with `test` among its arguments. A nested name does not count.
+function isTestAttr(body) {
+  const blanked = body.replace(/"(?:\\[\s\S]|[^"\\])*"/g, '""');
+  for (const entry of topLevelEntries(blanked)) {
+    const name = /^\w+/.exec(entry)?.[0];
+    if (TEST_ATTR_NAMES.has(name)) return true;
+    if (name === 'mode') {
+      const args = entry.slice(entry.indexOf('(') + 1, entry.lastIndexOf(')'));
+      if (args.split(',').some((a) => a.trim() === 'test')) return true;
+    }
+  }
+  return false;
+}
+
+// Where the item starting at `start` ends. An item ends at the brace that closes
+// its first brace, or at the first semicolon outside brackets. A positional struct
+// ends at its `)`, unless `has ...;` follows: Move wants no semicolon there. A
+// module label (`module a::b;`) runs to the next module, stopping before that
+// module's attributes, or to the end of the file.
+const MODULE_START = /(?:extend\s+)?module(?!\w)/y;
+const STRUCT_START = /(?:public(?:\s*\(\s*\w+\s*\))?\s+)?(?:native\s+)?struct(?!\w)/y;
+const POSTFIX_ABILITIES = /\s*has(?!\w)/y;
+const startsAt = (re, text, at) => { re.lastIndex = at; return re.test(text); };
+
+function itemEnd(text, start, closer, carry) {
+  const isModule = startsAt(MODULE_START, text, start);
+  const isStruct = startsAt(STRUCT_START, text, start);
+  let depth = 0;
+  // A struct is read from after its keyword, past the brackets of `public(package)`.
+  for (let q = isStruct ? STRUCT_START.lastIndex : start; q < text.length; q++) {
+    const ch = text[q];
+    if (ch === '"') { q = skipString(text, q, carry) - 1; continue; }
+    if (isStruct && ch === '(' && closer.has(q)) {
+      const after = closer.get(q) + 1;
+      if (!startsAt(POSTFIX_ABILITIES, text, after)) return after;
+      q = after - 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth--;
+    else if (depth <= 0 && ch === '{') return closer.has(q) ? closer.get(q) + 1 : text.length;
+    else if (depth <= 0 && ch === '}') return q;
+    else if (depth <= 0 && ch === ';') return isModule ? labelEnd(text, q + 1, closer, carry) : q + 1;
+  }
+  return text.length;
+}
+
+// Where the members of a module label end: before the next module and its attributes.
+function labelEnd(text, from, closer, carry) {
+  let q = from;
+  let itemStart = -1;
+  while (q < text.length) {
+    if (/\s/.test(text[q])) { q++; continue; }
+    if (itemStart < 0) itemStart = q;
+    if (text[q] === '#' && text[q + 1] === '[' && closer.has(q + 1)) { q = closer.get(q + 1) + 1; continue; }
+    if (startsAt(MODULE_START, text, q)) return itemStart;
+    const end = itemEnd(text, q, closer, carry);
+    if (end === q) return q;
+    q = end;
+    itemStart = -1;
+  }
+  return text.length;
+}
+
+// [start, end) ranges of test-only items, sorted and disjoint, over the joined rows.
+function testOnlyRanges(text, carry) {
+  const closer = pairClosers(text, carry);
+  const ranges = [];
+  let p = 0;
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === '"') { p = skipString(text, p, carry); continue; }
+    if (ch !== '#' || text[p + 1] !== '[' || !closer.has(p + 1)) { p++; continue; }
+    const close = closer.get(p + 1);
+    if (!isTestAttr(text.slice(p + 2, close))) { p = close + 1; continue; }
+    // Attributes stacked after the test attribute belong to the same item.
+    let s = close + 1;
+    for (;;) {
+      while (s < text.length && /\s/.test(text[s])) s++;
+      if (text[s] === '#' && text[s + 1] === '[' && closer.has(s + 1)) s = closer.get(s + 1) + 1;
+      else break;
+    }
+    const end = itemEnd(text, s, closer, carry);
+    ranges.push([p, end]);
+    p = end;
+  }
+  return ranges;
+}
+
 // One scan yields every assert! and abort site outside strings and comments.
-// A bare `abort` (no code) yields nothing.
+// A bare `abort` (no code) yields nothing. A site inside a test-only item is
+// marked `testOnly`.
 function assertSites(lines) {
   const { rows: stripped, carry } = commentFreeRows(lines);
+  const text = stripped.join('\n');
+  const ranges = testOnlyRanges(text, carry);
+  const rowStart = [];
+  let offset = 0;
+  for (const row of stripped) { rowStart.push(offset); offset += row.length + 1; }
+  let range = 0;
+  const testOnlyAt = (at) => {
+    while (range < ranges.length && ranges[range][1] <= at) range++;
+    return range < ranges.length && ranges[range][0] <= at;
+  };
   const sites = [];
   let i = 0;
   let j = 0;
@@ -177,7 +329,7 @@ function assertSites(lines) {
       while (k < row.length && /\s/.test(row[k])) k++;
       if (row[k] !== '(') { j += 'assert!'.length; continue; }
       const parsed = readAssert(stripped, i, k, carry);
-      sites.push({ kind: 'assert', line: i + 1, code: parsed.closed ? parsed.code : null });
+      sites.push({ kind: 'assert', line: i + 1, code: parsed.closed ? parsed.code : null, testOnly: testOnlyAt(rowStart[i] + j) });
       // A call that does not close on this row leaves the rest of the row to scan.
       // Later rows start at column 0.
       argsUntil = parsed.closed && parsed.i === i ? parsed.j : row.length;
@@ -187,7 +339,7 @@ function assertSites(lines) {
     }
     if (boundary && row.startsWith('abort', j) && !/\w/.test(row[j + 'abort'.length] ?? '')) {
       const code = abortCode(stripped, i, j + 'abort'.length);
-      if (code) sites.push({ kind: 'abort', line: i + 1, code });
+      if (code) sites.push({ kind: 'abort', line: i + 1, code, testOnly: testOnlyAt(rowStart[i] + j) });
       j += 'abort'.length;
       continue;
     }
@@ -215,6 +367,7 @@ function extractAsserts(filePath) {
       code: site.code,
       text: line,
       type: site.code ? 'assert' : 'unparsed',
+      testOnly: site.testOnly,
     });
   }
 
@@ -225,6 +378,7 @@ function extractAsserts(filePath) {
       code: site.code,
       text: lines[site.line - 1].trim(),
       type: 'abort',
+      testOnly: site.testOnly,
     });
   }
 
@@ -652,12 +806,16 @@ if (scopeFiles) {
 // pair only with scoped failures
 const failureCodes = new Set(scopedFailures.map(f => f.code));
 
-const unpaired = targetAsserts.filter(a => !failureCodes.has(a.code));
-const covered = targetAsserts.filter(a => failureCodes.has(a.code));
+// The score counts the sites outside test-only code; the others are reported, not scored.
+const scored = targetAsserts.filter(a => !a.testOnly);
+const testOnlySkipped = targetAsserts.length - scored.length;
+const unpaired = scored.filter(a => !failureCodes.has(a.code));
+const covered = scored.filter(a => failureCodes.has(a.code));
 
 console.log('--- Coverage ---');
-console.log(`Covered:  ${covered.length}/${targetAsserts.length}`);
-console.log(`Unpaired: ${unpaired.length}/${targetAsserts.length}`);
+console.log(`Covered:  ${covered.length}/${scored.length}`);
+console.log(`Unpaired: ${unpaired.length}/${scored.length}`);
+if (testOnlySkipped > 0) console.log(`Skipped ${testOnlySkipped} site(s) in test-only code.`);
 
 if (unpaired.length > 0) {
   console.log('\nUnpaired asserts (no matching expected_failure test):');
@@ -762,7 +920,7 @@ if (doMutate) {
 
 // summary
 console.log('\n--- Summary ---');
-const unparsedAsserts = targetAsserts.filter(a => a.type === 'unparsed');
+const unparsedAsserts = scored.filter(a => a.type === 'unparsed');
 if (unparsedAsserts.length > 0) {
   console.log(`\n⚠ ${unparsedAsserts.length} assert(s) could not be parsed and are NOT scored:`);
   for (const a of unparsedAsserts) console.log(`  ? ${a.file}:${a.line}  ${a.text.trim()}`);
@@ -780,12 +938,14 @@ if (sourceFiles.length === 0) {
   gateFailed = true;
 }
 
-const coverageScore = targetAsserts.length > 0
-  ? Math.round((covered.length / targetAsserts.length) * 100)
+const coverageScore = scored.length > 0
+  ? Math.round((covered.length / scored.length) * 100)
   : 100;
-console.log(targetAsserts.length === 0
-  ? 'Assert coverage: n/a (no assert sites found — nothing to measure)'
-  : `Assert coverage: ${coverageScore}% (${covered.length}/${targetAsserts.length})`);
+console.log(scored.length === 0
+  ? (testOnlySkipped > 0
+    ? 'Assert coverage: n/a (every assert site is in test-only code — nothing to measure)'
+    : 'Assert coverage: n/a (no assert sites found — nothing to measure)')
+  : `Assert coverage: ${coverageScore}% (${covered.length}/${scored.length})`);
 if (unpaired.length > 0) {
   console.log(`⚠ ${unpaired.length} assert(s) have no expected_failure test`);
   gateFailed = true;
@@ -796,7 +956,7 @@ if (unpaired.length === 0) {
   } else if (mutationWeak) {
     console.log('✓ All asserts paired, but mutation testing found weaknesses (see above)');
   } else {
-    console.log(targetAsserts.length === 0
+    console.log(scored.length === 0
       ? 'No assert sites to check.'
       : '✓ All asserts have matching expected_failure tests');
   }
@@ -885,7 +1045,9 @@ if (jsonPath) {
     tests: testDir,
     coverage: {
       covered: covered.length,
-      total: targetAsserts.length,
+      total: scored.length,
+      // Sites inside test-only code: left out of total and percent, counted here.
+      testOnlySkipped,
       // null, not 100, when there was nothing to measure -- matches the
       // console's own "n/a" branch above. A machine reader (the Action's
       // coverage-percent output, a dashboard) that only sees the number
@@ -893,7 +1055,7 @@ if (jsonPath) {
       // (GHSA-w7pc fixed this for the console text; this JSON field, and
       // the Action output that reads directly from it, still published
       // a bare 100).
-      percent: targetAsserts.length > 0 ? coverageScore : null,
+      percent: scored.length > 0 ? coverageScore : null,
       unpaired: unpaired.map(a => ({
         file: a.file, line: a.line, code: a.code, type: a.type,
       })),
