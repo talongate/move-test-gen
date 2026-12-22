@@ -28,6 +28,7 @@ trusting any gate change, and in CI.
 | 11-lint-rules | Nine of the lint rules (MOV-001, MOV-002, MOV-003, MOV-004, MOV-005, MOV-006, MOV-008, MOV-011, MOV-012; MOV-013 is pinned by case 23): synthetic Move source, no sui needed. Pins positive detection, false-positive suppression, and test-function skip for each rule. |
 | 12-mov001-exemptions | MOV-001's name-based exemption list (`init`, `test_*`, `*_test`, `testing`, `destroy`) is pinned exactly — nothing else stops it from being widened or narrowed by accident, and a widened list is a silent gate bypass. Also pins that the exemption is name-based: `init` is skipped whatever it does. |
 | 13-lint-endtoend | Case 11 covers each rule's `check()` directly, not what's around it. This spawns the real CLI twice — once against a tree with a HIGH finding, once against a clean tree — and asserts the exit code both ways, covering `lint.mjs`'s rule discovery/count and `check-coverage.mjs`'s severity-to-exit mapping. |
+| 27-every-abort-counted | Every abort site counted, not only the first per line: two aborts on one line (braced, flat), `abort(E)`, a code on the next line, an abort in an assert's arguments, a module-qualified code, a string over two lines, an assert after a block label. Not sites: a bare `abort` (also before `else`), strings, comments, `abort_code`, `aborts(`, `will_abort(`, an assert inside another assert's arguments. Pins 15 sites, 2 paired by the test. |
 
 ## Known limitations
 

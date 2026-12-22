@@ -224,11 +224,13 @@ that something was silenced rather than never found.
 
 ## Known limitations
 
-The checker is a regex-based parser, not a compiler. It handles the common patterns — including multi-line asserts, more than one assert on a line, module-qualified aborts, and string literals with `//` — but edge cases exist:
+The checker is a regex-based parser, not a compiler. It handles the common patterns — including multi-line asserts, more than one assert or abort on a line, module-qualified aborts, and string literals with `//` — but edge cases exist:
 
 - **Multi-line attributes** — `#[expected_failure(...)]` split across lines is not detected. Keep attributes on a single line.
 - **Mutation testing** requires `sui` CLI installed locally. Layer 1 (assert pairing) works anywhere.
 - **Abort code pairing** is by error constant name, not by which function throws it. If two functions use the same `EZeroAmount`, one `#[expected_failure]` test covers both — the checker warns about this but does not flag it as unpaired.
+- **Bare `abort`** — an `abort` with no code is not counted, because there is no code for a test to name.
+- **Assert inside another assert** — an assert inside the arguments of another assert on the same line, such as a macro lambda, is not counted.
 
 ## CI integration
 
