@@ -20,13 +20,14 @@
  *     fixture's content, not that they're broken). Pre-fix, the one-line
  *     form fired only 1 of those 7 (MOV-003, which has its own independent
  *     scanner unrelated to move-parser.mjs and happened to still catch this
- *     particular division). Post-fix: 5 of 7 (MOV-002/003/004/008/011).
- *     Still blind: MOV-001 AND MOV-005 -- BOTH have their own independent,
- *     separately-anchored line-scanners (confirmed: `grep -l move-parser
- *     rules/*.mjs` returns only 002/004/008/011), so a mechanism fix in
- *     move-parser.mjs cannot reach either. Fixing them needs their own rule
- *     files, out of this unit's scope by the dispatch's own rails --
- *     disclosed here, not silently dropped and not fixed.
+ *     particular division). Post-fix: 5 of 7 (MOV-002/003/004/008/011). MOV-005
+ *     joined later: it judges statements, so the one-line call counts.
+ *     Still blind: MOV-001 -- it has its own independent, separately-anchored
+ *     line-scanner (confirmed: `grep -l move-parser rules/*.mjs` lists seven
+ *     rules, 002 003 004 008 011 012 013, and not 001), so a mechanism fix in
+ *     move-parser.mjs cannot reach it. Fixing it needs its own rule-file
+ *     change, out of this unit's scope -- disclosed here, not silently
+ *     dropped and not fixed.
  *
  *     MOV-008 is CONDITIONAL on a one-line module, not unconditionally
  *     fixed: parseBody()'s assert-condition capture (`assert!\s*\((.+)/`)
@@ -133,17 +134,13 @@ assert(
   multiFired.length === 7 && RULE_FILES.every(([label]) => multiFired.includes(label))
 );
 assert(
-  `the one-line form fires exactly MOV-002/003/004/008/011, five of seven (got: ${oneFired.join(',')})`,
-  oneFired.length === 5 &&
-    ['MOV-002', 'MOV-003', 'MOV-004', 'MOV-008', 'MOV-011'].every((r) => oneFired.includes(r))
+  `the one-line form fires exactly MOV-002/003/004/005/008/011, six of seven (got: ${oneFired.join(',')})`,
+  oneFired.length === 6 &&
+    ['MOV-002', 'MOV-003', 'MOV-004', 'MOV-005', 'MOV-008', 'MOV-011'].every((r) => oneFired.includes(r))
 );
 assert(
   'KNOWN LIMITATION: MOV-001 does NOT fire on the one-line form (own independent scanner, unreachable from move-parser.mjs)',
   !oneFired.includes('MOV-001')
-);
-assert(
-  'KNOWN LIMITATION: MOV-005 does NOT fire on the one-line form (own independent scanner, unreachable from move-parser.mjs)',
-  !oneFired.includes('MOV-005')
 );
 
 // ── MOV-008's conditional gap on a one-liner ────────────────────────────
@@ -330,5 +327,5 @@ if (errs.length) {
   for (const e of errs) console.log(`  ✗ ${e}`);
   process.exit(1);
 }
-console.log('unparseable source no longer reads as clean, on BOTH entry points: one-line module 1->5 of 7 rules (MOV-001/005 stay a documented gap, MOV-008 conditional and disclosed), unterminated /* gets an unreadable verdict + exit 3 + honest wording from lint.mjs AND check-coverage.mjs --lint alike, empty/comment-only files stay clean, a real finding outranks an unreadable file on both entry points');
+console.log('unparseable source no longer reads as clean, on BOTH entry points: one-line module 1->6 of 7 rules (MOV-001 stays a documented gap, MOV-008 conditional and disclosed), unterminated /* gets an unreadable verdict + exit 3 + honest wording from lint.mjs AND check-coverage.mjs --lint alike, empty/comment-only files stay clean, a real finding outranks an unreadable file on both entry points');
 process.exit(0);
