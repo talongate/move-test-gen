@@ -88,7 +88,7 @@ After generating tests, verify nothing was missed:
 node scripts/check-coverage.mjs ./sources ./tests
 ```
 
-This scans every `assert!` and `abort` in your source modules, every `#[expected_failure]` in your tests, and reports unpaired asserts — abort paths that have no corresponding failure test.
+This scans every `assert!` and `abort` in your source modules, every `#[expected_failure]` in your tests, and reports unpaired asserts — abort paths that have no corresponding failure test. Sites inside `#[test]` and `#[test_only]` code are left out of the count, and the report prints how many.
 
 For stronger verification, add `--mutate`:
 
