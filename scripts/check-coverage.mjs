@@ -28,24 +28,38 @@ import { filterByScope } from './scope-filter.mjs';
 import { walkDir } from './walk-dir.mjs';
 
 // ── helpers ──────────────────────────────────────────────────────────
-function stripComment(line) {
-  // Remove trailing // comment, but not inside string literals
-  let inString = false;
-  let quote = null;
-  for (let i = 0; i < line.length - 1; i++) {
-    const ch = line[i];
-    if (inString) {
-      if (ch === '\\') { i++; continue; } // skip escaped char
-      if (ch === quote) inString = false;
-    } else {
-      if (ch === '"' || ch === '\'') { inString = true; quote = ch; }
-      if (ch === '/' && line[i + 1] === '/' && !inString) return line.slice(0, i).trim();
-    }
-  }
-  return line.trim();
+// A Move string may span rows, so "in a string" carries across rows. A file
+// that ends inside a string is scanned one row at a time, so a stray quote cannot silence it.
+function commentFreeRows(lines) {
+  const carried = stripRows(lines, true);
+  if (!carried.openAtEnd) return { rows: carried.rows, carry: true };
+  return { rows: stripRows(lines, false).rows, carry: false };
 }
 
-function readAssert(lines, i, j) {
+// Rows without their trailing `//` comment; `carry` keeps a string open into the next row.
+function stripRows(lines, carry) {
+  let inStr = false;
+  const rows = lines.map((line) => {
+    if (!carry) inStr = false;
+    let end = line.length;
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c];
+      if (inStr) {
+        if (ch === '\\') c++; // skip the escaped char
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '/' && line[c + 1] === '/') {
+        end = c;
+        break;
+      }
+    }
+    return line.slice(0, end).trim();
+  });
+  return { rows, openAtEnd: inStr };
+}
+
+function readAssert(lines, i, j, carry) {
   let depth = 0;
   let inStr = false;
   let quote = '';
@@ -69,7 +83,7 @@ function readAssert(lines, i, j) {
         j++;
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if (ch === '"') {
         inStr = true;
         quote = ch;
         buf += ch;
@@ -96,7 +110,7 @@ function readAssert(lines, i, j) {
     if (closed) break;
     i++;
     j = 0;
-    inStr = false;
+    if (!carry) inStr = false;
     buf += ' ';
   }
 
@@ -111,36 +125,225 @@ function readAssert(lines, i, j) {
   return { code, closed, i, j };
 }
 
-function assertSites(lines) {
-  const stripped = lines.map(stripComment);
-  const sites = [];
-  for (let i = 0; i < stripped.length; i++) {
-    const row = stripped[i];
-    let j = 0;
-    let inStr = false;
-    let quote = '';
-    while (j < row.length) {
-      const ch = row[j];
-      if (inStr) {
-        if (ch === '\\') { j += 2; continue; }
-        if (ch === quote) inStr = false;
-        j++;
-        continue;
-      }
-      if (ch === '"' || ch === "'") { inStr = true; quote = ch; j++; continue; }
-      const boundary = j === 0 || !/\w/.test(row[j - 1]);
-      if (boundary && row.startsWith('assert!', j)) {
-        let k = j + 'assert!'.length;
-        while (k < row.length && /\s/.test(row[k])) k++;
-        if (row[k] !== '(') { j += 'assert!'.length; continue; }
-        const parsed = readAssert(stripped, i, k);
-        sites.push({ line: i + 1, code: parsed.closed ? parsed.code : null });
-        if (!parsed.closed || parsed.i !== i) break;
-        j = parsed.j;
-        continue;
-      }
-      j++;
+// The code of an `abort`: the first name after it, past whitespace and `(`,
+// possibly on a later line; a module path takes its last segment. Sticky
+// regex so a long run of aborts on one line stays linear.
+const ABORT_CODE = /(?:\w+::)*(\w+)/y;
+// Reserved words the compiler's at_start_of_exp refuses: after a bare `abort`,
+// one ends it (`if (c) abort else x`), so it is never the code.
+const NOT_AN_EXPRESSION_START = new Set([
+  'as', 'const', 'else', 'enum', 'for', 'friend', 'fun', 'let', 'module',
+  'mut', 'native', 'public', 'struct', 'type', 'use',
+]);
+function abortCode(rows, i, j) {
+  for (let r = i; r < rows.length; r++) {
+    const row = rows[r];
+    let k = r === i ? j : 0;
+    while (k < row.length && (/\s/.test(row[k]) || row[k] === '(')) k++;
+    if (k < row.length) {
+      ABORT_CODE.lastIndex = k;
+      const m = ABORT_CODE.exec(row);
+      if (!m || NOT_AN_EXPRESSION_START.has(m[1])) return null;
+      return m[1];
     }
+  }
+  return null;
+}
+
+// ── test-only code ───────────────────────────────────────────────────
+// A site inside a test-only item is marked, not dropped: the score leaves it
+// out, while --scope and --mutate still see it. Every helper here is linear.
+const TEST_ATTR_NAMES = new Set(['test_only', 'test', 'random_test']);
+
+// Index just past the string whose opening quote is at q. A string with no
+// closing quote ends at the row break when `carry` is false, as the row scan does.
+function skipString(text, q, carry) {
+  for (let i = q + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === '"') return i + 1;
+    if (!carry && ch === '\n') return i;
+  }
+  return text.length;
+}
+
+// Each `[`, `(` and `{` mapped to its closer, in one pass. Unmatched openers are absent.
+function pairClosers(text, carry) {
+  const closer = new Map();
+  const squares = [];
+  const rounds = [];
+  const braces = [];
+  for (let p = 0; p < text.length; p++) {
+    const ch = text[p];
+    if (ch === '"') { p = skipString(text, p, carry) - 1; continue; }
+    if (ch === '[') squares.push(p);
+    else if (ch === '(') rounds.push(p);
+    else if (ch === ')' && rounds.length) closer.set(rounds.pop(), p);
+    else if (ch === '{') braces.push(p);
+    else if (ch === ']' && squares.length) closer.set(squares.pop(), p);
+    else if (ch === '}' && braces.length) closer.set(braces.pop(), p);
+  }
+  return closer;
+}
+
+// The entries of an attribute body, split on the commas outside any bracket.
+function topLevelEntries(body) {
+  const entries = [];
+  let depth = 0;
+  let cur = '';
+  for (const ch of body) {
+    if (ch === ',' && depth === 0) { entries.push(cur.trim()); cur = ''; continue; }
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth--;
+    cur += ch;
+  }
+  entries.push(cur.trim());
+  return entries;
+}
+
+// A test attribute names one of its top-level entries as a test name, or
+// mode(...) with `test` among its arguments. A nested name does not count.
+function isTestAttr(body) {
+  const blanked = body.replace(/"(?:\\[\s\S]|[^"\\])*"/g, '""');
+  for (const entry of topLevelEntries(blanked)) {
+    const name = /^\w+/.exec(entry)?.[0];
+    if (TEST_ATTR_NAMES.has(name)) return true;
+    if (name === 'mode') {
+      const args = entry.slice(entry.indexOf('(') + 1, entry.lastIndexOf(')'));
+      if (args.split(',').some((a) => a.trim() === 'test')) return true;
+    }
+  }
+  return false;
+}
+
+// Where the item starting at `start` ends. An item ends at the brace that closes
+// its first brace, or at the first semicolon outside brackets. A positional struct
+// ends at its `)`, unless `has ...;` follows: Move wants no semicolon there. A
+// module label (`module a::b;`) runs to the next module, stopping before that
+// module's attributes, or to the end of the file.
+const MODULE_START = /(?:extend\s+)?module(?!\w)/y;
+const STRUCT_START = /(?:public(?:\s*\(\s*\w+\s*\))?\s+)?(?:native\s+)?struct(?!\w)/y;
+const POSTFIX_ABILITIES = /\s*has(?!\w)/y;
+const startsAt = (re, text, at) => { re.lastIndex = at; return re.test(text); };
+
+function itemEnd(text, start, closer, carry) {
+  const isModule = startsAt(MODULE_START, text, start);
+  const isStruct = startsAt(STRUCT_START, text, start);
+  let depth = 0;
+  // A struct is read from after its keyword, past the brackets of `public(package)`.
+  for (let q = isStruct ? STRUCT_START.lastIndex : start; q < text.length; q++) {
+    const ch = text[q];
+    if (ch === '"') { q = skipString(text, q, carry) - 1; continue; }
+    if (isStruct && ch === '(' && closer.has(q)) {
+      const after = closer.get(q) + 1;
+      if (!startsAt(POSTFIX_ABILITIES, text, after)) return after;
+      q = after - 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth--;
+    else if (depth <= 0 && ch === '{') return closer.has(q) ? closer.get(q) + 1 : text.length;
+    else if (depth <= 0 && ch === '}') return q;
+    else if (depth <= 0 && ch === ';') return isModule ? labelEnd(text, q + 1, closer, carry) : q + 1;
+  }
+  return text.length;
+}
+
+// Where the members of a module label end: before the next module and its attributes.
+function labelEnd(text, from, closer, carry) {
+  let q = from;
+  let itemStart = -1;
+  while (q < text.length) {
+    if (/\s/.test(text[q])) { q++; continue; }
+    if (itemStart < 0) itemStart = q;
+    if (text[q] === '#' && text[q + 1] === '[' && closer.has(q + 1)) { q = closer.get(q + 1) + 1; continue; }
+    if (startsAt(MODULE_START, text, q)) return itemStart;
+    const end = itemEnd(text, q, closer, carry);
+    if (end === q) return q;
+    q = end;
+    itemStart = -1;
+  }
+  return text.length;
+}
+
+// [start, end) ranges of test-only items, sorted and disjoint, over the joined rows.
+function testOnlyRanges(text, carry) {
+  const closer = pairClosers(text, carry);
+  const ranges = [];
+  let p = 0;
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === '"') { p = skipString(text, p, carry); continue; }
+    if (ch !== '#' || text[p + 1] !== '[' || !closer.has(p + 1)) { p++; continue; }
+    const close = closer.get(p + 1);
+    if (!isTestAttr(text.slice(p + 2, close))) { p = close + 1; continue; }
+    // Attributes stacked after the test attribute belong to the same item.
+    let s = close + 1;
+    for (;;) {
+      while (s < text.length && /\s/.test(text[s])) s++;
+      if (text[s] === '#' && text[s + 1] === '[' && closer.has(s + 1)) s = closer.get(s + 1) + 1;
+      else break;
+    }
+    const end = itemEnd(text, s, closer, carry);
+    ranges.push([p, end]);
+    p = end;
+  }
+  return ranges;
+}
+
+// One scan yields every assert! and abort site outside strings and comments.
+// A bare `abort` (no code) yields nothing. A site inside a test-only item is
+// marked `testOnly`.
+function assertSites(lines) {
+  const { rows: stripped, carry } = commentFreeRows(lines);
+  const text = stripped.join('\n');
+  const ranges = testOnlyRanges(text, carry);
+  const rowStart = [];
+  let offset = 0;
+  for (const row of stripped) { rowStart.push(offset); offset += row.length + 1; }
+  let range = 0;
+  const testOnlyAt = (at) => {
+    while (range < ranges.length && ranges[range][1] <= at) range++;
+    return range < ranges.length && ranges[range][0] <= at;
+  };
+  const sites = [];
+  let i = 0;
+  let j = 0;
+  let inStr = false;
+  // Asserts before this column sit inside an assert already read: not sites.
+  let argsUntil = 0;
+  while (i < stripped.length) {
+    const row = stripped[i];
+    if (j >= row.length) { i++; j = 0; if (!carry) inStr = false; argsUntil = 0; continue; }
+    const ch = row[j];
+    if (inStr) {
+      if (ch === '\\') { j += 2; continue; }
+      if (ch === '"') inStr = false;
+      j++;
+      continue;
+    }
+    if (ch === '"') { inStr = true; j++; continue; }
+    const boundary = j === 0 || !/\w/.test(row[j - 1]);
+    if (boundary && j >= argsUntil && row.startsWith('assert!', j)) {
+      let k = j + 'assert!'.length;
+      while (k < row.length && /\s/.test(row[k])) k++;
+      if (row[k] !== '(') { j += 'assert!'.length; continue; }
+      const parsed = readAssert(stripped, i, k, carry);
+      sites.push({ kind: 'assert', line: i + 1, code: parsed.closed ? parsed.code : null, testOnly: testOnlyAt(rowStart[i] + j) });
+      // A call that does not close on this row leaves the rest of the row to scan.
+      // Later rows start at column 0.
+      argsUntil = parsed.closed && parsed.i === i ? parsed.j : row.length;
+      // The arguments are scanned on too: an abort inside them is a site as well.
+      j = k + 1;
+      continue;
+    }
+    if (boundary && row.startsWith('abort', j) && !/\w/.test(row[j + 'abort'.length] ?? '')) {
+      const code = abortCode(stripped, i, j + 'abort'.length);
+      if (code) sites.push({ kind: 'abort', line: i + 1, code, testOnly: testOnlyAt(rowStart[i] + j) });
+      j += 'abort'.length;
+      continue;
+    }
+    j++;
   }
   return sites;
 }
@@ -150,7 +353,9 @@ function extractAsserts(filePath) {
   const lines = content.split('\n');
   const asserts = [];
 
-  for (const site of assertSites(lines)) {
+  const sites = assertSites(lines);
+
+  for (const site of sites.filter(s => s.kind === 'assert')) {
     const line = lines[site.line - 1].trim();
     // An assert! we can SEE but cannot READ is not an absent assert.
     // Discarding it removed it from both sides of the ratio, so a file of
@@ -162,24 +367,19 @@ function extractAsserts(filePath) {
       code: site.code,
       text: line,
       type: site.code ? 'assert' : 'unparsed',
+      testOnly: site.testOnly,
     });
   }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line.startsWith('//')) continue;
-    const code = stripComment(line);
-    // abort ERROR_CODE — handle module-qualified (take last segment after ::)
-    const abortMatch = code.match(/\babort\s+(?:[\w:]*::)?(\w+)\b/);
-    if (abortMatch) {
-      asserts.push({
-        file: filePath,
-        line: i + 1,
-        code: abortMatch[1],
-        text: line,
-        type: 'abort',
-      });
-    }
+  for (const site of sites.filter(s => s.kind === 'abort')) {
+    asserts.push({
+      file: filePath,
+      line: site.line,
+      code: site.code,
+      text: lines[site.line - 1].trim(),
+      type: 'abort',
+      testOnly: site.testOnly,
+    });
   }
 
   return asserts;
@@ -189,13 +389,14 @@ function extractExpectedFailures(filePath) {
   const content = stripBlockComments(readFileSync(filePath, 'utf8'));
   const lines = content.split('\n');
   const failures = [];
+  const { rows } = commentFreeRows(lines);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
 
     // skip commented-out test annotations
     if (line.startsWith('//')) continue;
-    const src = stripComment(line);
+    const src = rows[i];
 
     // #[expected_failure(abort_code = module::ERROR_CODE)] or with location=
     // Match abort_code value, stop at comma or closing paren
@@ -605,12 +806,16 @@ if (scopeFiles) {
 // pair only with scoped failures
 const failureCodes = new Set(scopedFailures.map(f => f.code));
 
-const unpaired = targetAsserts.filter(a => !failureCodes.has(a.code));
-const covered = targetAsserts.filter(a => failureCodes.has(a.code));
+// The score counts the sites outside test-only code; the others are reported, not scored.
+const scored = targetAsserts.filter(a => !a.testOnly);
+const testOnlySkipped = targetAsserts.length - scored.length;
+const unpaired = scored.filter(a => !failureCodes.has(a.code));
+const covered = scored.filter(a => failureCodes.has(a.code));
 
 console.log('--- Coverage ---');
-console.log(`Covered:  ${covered.length}/${targetAsserts.length}`);
-console.log(`Unpaired: ${unpaired.length}/${targetAsserts.length}`);
+console.log(`Covered:  ${covered.length}/${scored.length}`);
+console.log(`Unpaired: ${unpaired.length}/${scored.length}`);
+if (testOnlySkipped > 0) console.log(`Skipped ${testOnlySkipped} site(s) in test-only code.`);
 
 if (unpaired.length > 0) {
   console.log('\nUnpaired asserts (no matching expected_failure test):');
@@ -715,7 +920,7 @@ if (doMutate) {
 
 // summary
 console.log('\n--- Summary ---');
-const unparsedAsserts = targetAsserts.filter(a => a.type === 'unparsed');
+const unparsedAsserts = scored.filter(a => a.type === 'unparsed');
 if (unparsedAsserts.length > 0) {
   console.log(`\n⚠ ${unparsedAsserts.length} assert(s) could not be parsed and are NOT scored:`);
   for (const a of unparsedAsserts) console.log(`  ? ${a.file}:${a.line}  ${a.text.trim()}`);
@@ -733,12 +938,14 @@ if (sourceFiles.length === 0) {
   gateFailed = true;
 }
 
-const coverageScore = targetAsserts.length > 0
-  ? Math.round((covered.length / targetAsserts.length) * 100)
+const coverageScore = scored.length > 0
+  ? Math.round((covered.length / scored.length) * 100)
   : 100;
-console.log(targetAsserts.length === 0
-  ? 'Assert coverage: n/a (no assert sites found — nothing to measure)'
-  : `Assert coverage: ${coverageScore}% (${covered.length}/${targetAsserts.length})`);
+console.log(scored.length === 0
+  ? (testOnlySkipped > 0
+    ? 'Assert coverage: n/a (every assert site is in test-only code — nothing to measure)'
+    : 'Assert coverage: n/a (no assert sites found — nothing to measure)')
+  : `Assert coverage: ${coverageScore}% (${covered.length}/${scored.length})`);
 if (unpaired.length > 0) {
   console.log(`⚠ ${unpaired.length} assert(s) have no expected_failure test`);
   gateFailed = true;
@@ -749,7 +956,7 @@ if (unpaired.length === 0) {
   } else if (mutationWeak) {
     console.log('✓ All asserts paired, but mutation testing found weaknesses (see above)');
   } else {
-    console.log(targetAsserts.length === 0
+    console.log(scored.length === 0
       ? 'No assert sites to check.'
       : '✓ All asserts have matching expected_failure tests');
   }
@@ -838,7 +1045,9 @@ if (jsonPath) {
     tests: testDir,
     coverage: {
       covered: covered.length,
-      total: targetAsserts.length,
+      total: scored.length,
+      // Sites inside test-only code: left out of total and percent, counted here.
+      testOnlySkipped,
       // null, not 100, when there was nothing to measure -- matches the
       // console's own "n/a" branch above. A machine reader (the Action's
       // coverage-percent output, a dashboard) that only sees the number
@@ -846,7 +1055,7 @@ if (jsonPath) {
       // (GHSA-w7pc fixed this for the console text; this JSON field, and
       // the Action output that reads directly from it, still published
       // a bare 100).
-      percent: targetAsserts.length > 0 ? coverageScore : null,
+      percent: scored.length > 0 ? coverageScore : null,
       unpaired: unpaired.map(a => ({
         file: a.file, line: a.line, code: a.code, type: a.type,
       })),
