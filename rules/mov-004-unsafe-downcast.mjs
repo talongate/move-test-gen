@@ -2,12 +2,14 @@
  * MOV-004: Unsafe integer downcast without overflow check.
  *
  * Flags `(expr as u64)` casts from u128/u256 where no preceding
- * assert guards against truncation. Move's `as` operator silently
- * truncates on overflow — unlike arithmetic ops which abort.
+ * assert guards the cast. Move's `as` aborts when the value does not fit the
+ * target type, so an unguarded cast fails the call at run time, and whatever
+ * it serves can get stuck. An assert before the cast gives a named abort code
+ * instead of a bare arithmetic error.
  *
  * Uses the Move parser to:
  *   - track the source type of the expression being cast
- *   - skip casts from u8/u16/u32 (always safe, no truncation)
+ *   - skip casts from u8/u16/u32 (always safe: the value always fits u64)
  *   - check for overflow asserts within the same function scope
  *   - skip test functions and library internals
  */
