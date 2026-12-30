@@ -1,0 +1,5 @@
+{
+  "note": "Block comments nest in Move: a `/*` inside a comment opens a level, and the comment ends at the `*/` that closes the outermost level. Code after a nested comment is code, so its sites count; a file that ends inside a comment is unterminated. A comment opener inside a string is nothing. A string that never closes ends at its row, so a later row's sites still count. Red first: on the stripper that stops at the first star-slash, the witness and the deep-nesting rows fail.",
+  "type": "script",
+  "script": "test.mjs"
+}

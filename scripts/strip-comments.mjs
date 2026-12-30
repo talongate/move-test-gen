@@ -7,7 +7,8 @@
  */
 function scan(text) {
   let result = '';
-  let inBlock = false;
+  // Block comments nest in Move: `depth` counts the open levels.
+  let depth = 0;
   let inString = false;
   let inLineComment = false;
   let quote = null;
@@ -19,8 +20,9 @@ function scan(text) {
       if (ch === '\n') inLineComment = false;
       continue;
     }
-    if (inBlock) {
-      if (ch === '*' && next === '/') { inBlock = false; i++; result += '  '; }
+    if (depth > 0) {
+      if (ch === '/' && next === '*') { depth++; i++; result += '  '; }
+      else if (ch === '*' && next === '/') { depth--; i++; result += '  '; }
       else result += (ch === '\n' ? '\n' : ' ');
       continue;
     }
@@ -31,11 +33,12 @@ function scan(text) {
       continue;
     }
     if (ch === '/' && next === '/') { inLineComment = true; result += ch; continue; }
-    if (ch === '"' || ch === '\'') { inString = true; quote = ch; result += ch; continue; }
-    if (ch === '/' && next === '*') { inBlock = true; i++; result += '  '; continue; }
+    // A `'` is never a quote in Move: it opens a block label (`break 'outer`).
+    if (ch === '"') { inString = true; quote = ch; result += ch; continue; }
+    if (ch === '/' && next === '*') { depth = 1; i++; result += '  '; continue; }
     result += ch;
   }
-  return { result, unterminated: inBlock };
+  return { result, unterminated: depth > 0 };
 }
 
 /**

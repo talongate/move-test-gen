@@ -1,0 +1,5 @@
+{
+  "note": "Layer 1 leaves test-only code out of the count. A site inside a test-only item (#[test_only] or #[test] and the other test names) is marked, not dropped: the score leaves it out and the report says how many. An exemption ends at its own item, never at the next one. An attribute in a comment or a string is nothing, and an allow, a bare expected_failure, ext(test) or a string inside an attribute are not test attributes. A sources folder whose every site is test-only reads n/a, never 100 percent. The real site right after each exempt item still counts.",
+  "type": "script",
+  "script": "test.mjs"
+}
