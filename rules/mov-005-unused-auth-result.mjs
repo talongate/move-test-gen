@@ -1,63 +1,134 @@
 /**
  * MOV-005: Authorization check result discarded (Typus pattern).
  *
- * Flags calls to bool-returning authorization functions where the
- * result is not bound to a variable, not passed to assert!, and
- * not used in an if/while condition. The call runs but the answer
- * is thrown away — the authorization is theater.
+ * Flags a call to a bool-returning authorization function that stands as a
+ * statement of its own: its value is not bound, assigned, returned or passed
+ * on, and it does not guard an `abort`, `return`, `break` or `continue`. The
+ * call runs and its answer is thrown away, so the authorization is theater.
  *
  * Why it matters: Typus Finance lost $3.44M because update_v2 called
- * vector::contains() on an authority whitelist and discarded the bool.
- * The check looked correct to every reviewer — the function name,
- * the arguments, even the comment ("check authority") all matched.
- * Only the assert! was missing. Move has no #[must_use] to catch this.
+ * vector::contains() on an authority whitelist and discarded the bool; only
+ * the assert! was missing. Since Sui 1.75.2 the compiler's `unused_return_value`
+ * lint, on by default in Sui builds, warns about this too; this rule fails the gate.
  *
- * Detection: standalone expression statements matching known auth
- * patterns without let binding, assert!, or if/while context.
+ * A `let` name that starts with `_`, or a bare `_ =`, discards the value and
+ * fires. A plain name binds and stays silent. A tuple or struct pattern is
+ * silent even when a name in it starts with `_`: the rule does not look inside.
+ *
+ * Limits: a call is silent in a branch with an exit directly in it, even on one
+ * path; an exit counts when it stands in the branch or in a block joined to it,
+ * not in a block inside that block. A value that leaves a block, a match arm or
+ * a lambda and is dropped outside stays silent, as
+ * `match (ok) { true => call, false => false };` does.
  */
 
 const RULE_ID = 'MOV-005';
 const SEVERITY = 'HIGH';
 const TITLE = 'authorization check result discarded';
 
-// Only bool-returning functions. Void functions that abort internally
-// (like Typus's admin::verify() which asserts inside) are NOT flagged —
-// calling them without binding the result is correct because there is no result.
-const AUTH_PATTERNS = [
-  /vector::contains\s*\(/,
-  // `<word>::contains(` needs only ONE word character before the `::` --
-  // that is all the old `\w+::contains` could ever be asked. Written with
-  // `\w+` it was O(n^2) on a long identifier (unanchored, retried from
-  // every offset inside the run; ~100% of a 6667ms run on a 40,000-char
-  // identifier, evaluated twice per line). A single `\w` is the same
-  // boolean at any length and has no quantifier to retry. (A `{1,128}`
-  // bound also kept the truthiness here, because sliding preserves it;
-  // this is simply the form with nothing to bound.)
-  /\w::contains\s*\(/,
-  /\bcontains\s*\(/,
-  // same one-character form, same reason, directly above.
-  /\w::has\s*\(/,
-  /\bhas\s*\(/,
-  /\bis_authorized\s*\(/,
-  /\bis_admin\s*\(/,
-  /\bis_owner\s*\(/,
-  /\bis_valid\s*\(/,
-  /\bhas_role\s*\(/,
-  /\bhas_permission\s*\(/,
-];
+// Bool-returning functions only. A void function that aborts inside (Typus's
+// admin::verify()) is correct to call without binding a result.
+const AUTH_CALLS = new Set([
+  'contains',
+  'has',
+  'is_authorized',
+  'is_admin',
+  'is_owner',
+  'is_valid',
+  'has_role',
+  'has_permission',
+]);
 
-const SAFE_CONTEXTS = [
-  /assert!\s*\(/,
-  // (?:mut\s+)? -- Move 2024's `let mut x = ...` puts the `mut` keyword
-  // between `let` and the bound name; without tolerating it, the pattern
-  // required `=` right after `let`'s first identifier and never matched
-  // `let mut x = ...` at all, flagging a properly-bound result as discarded.
-  /\blet\s+(?:mut\s+)?[a-zA-Z]\w*\s*=/,
-  /\bif\s*[\s(]/,
-  /\bwhile\s*\(/,
-  /\breturn\b/,
-  /=\s*$/,
-];
+// One token: a string (it may run over rows, and `\"` does not end it), a
+// `//` comment, a word, a two-character operator, `=>`, or one other mark.
+// Block comments are gone before any rule runs, so they are not matched here.
+const TOKEN = /"[^"\\]*(?:\\[\s\S][^"\\]*)*"?|\/\/[^\n]*|\w+|::|[=!<>]=|=>|\S/g;
+
+const EXIT = /^(?:abort|return|break|continue)$/;
+const CLOSER_OPENER = new Map([[')', '('], [']', '['], ['}', '{']]);
+// A `(` after one of these groups an expression: no frame, so its calls are the block's.
+const GROUPS_AFTER = new Set([';', '{', '}', '(', ')', '=', '&', '|', '==', '!=', 'else']);
+
+const newFrame = (open) => ({ open, toks: [], calls: [], exits: false });
+
+/**
+ * Collects each block statement's tokens and calls, then judges it at its `;`.
+ * In a statement's tokens an authorization call reads `@n` (n indexes the
+ * statement's calls), its arguments read `()`, and a bracket group or block
+ * that holds an exit reads `(!)` or `{!}`.
+ *
+ * @returns {Map<number, string>} line -> name of an authorization call whose
+ *   statement throws its result away
+ */
+function discardedCalls(source) {
+  const found = new Map();
+  const stack = [newFrame('{')];
+  const top = () => stack[stack.length - 1];
+  let line = 1;
+  let at = 0;
+  let prev = ';';
+  let wordLine = 1;
+
+  for (const m of source.matchAll(TOKEN)) {
+    for (; at < m.index; at++) if (source[at] === '\n') line++;
+    const t = m[0];
+    if (t.startsWith('//')) continue;
+    const f = top();
+
+    if (t === ';') {
+      if (f.open === '{') {
+        for (const c of discardedIn(f)) if (!found.has(c.line)) found.set(c.line, c.name);
+        f.toks = [];
+        f.calls = [];
+      }
+    } else if (CLOSER_OPENER.has(t)) {
+      if (t === '}') while (stack.length > 1 && top().open !== '{') stack.pop(); // and any bracket left open in it
+      if (stack.length > 1 && top().open === CLOSER_OPENER.get(t)) {
+        const inner = stack.pop();
+        top().toks.push(inner.open + (inner.exits ? '!' : '') + t);
+      }
+    } else {
+      // After a block, a word, `*`, `!`, `#` (an attribute) or `(` starts a new statement; `else` continues it.
+      const last = f.toks[f.toks.length - 1] ?? '';
+      if (/^\{!?\}$/.test(last) && (/^[\w*(#]/.test(t) || t === '!') && t !== 'else') {
+        f.toks = [];
+        f.calls = [];
+      }
+      if (EXIT.test(t)) f.exits = true;
+      if (t === '(' || t === '[' || t === '{') {
+        const w = f.toks.at(-1);
+        if (t === '(' && AUTH_CALLS.has(w) && w === prev && f.toks.at(-2) !== 'fun') {
+          const p = f.toks.at(-2);
+          const q = f.toks.at(-3);
+          f.toks[f.toks.length - 1] = `@${f.calls.length}`;
+          f.calls.push({ line: wordLine, name: p === '::' && /^\w/.test(q ?? '') ? `${q}::${w}` : w });
+        }
+        const isNegation = prev === '!' && !/^(?!else$)\w/.test(f.toks.at(-2) ?? ''); // `!(...)`, not `assert!(...)`
+        if (!(t === '(' && f.open === '{' && (isNegation || GROUPS_AFTER.has(prev)))) stack.push(newFrame(t));
+      } else {
+        f.toks.push(t[0] === '"' ? '""' : t); // the text of a string is not code
+        wordLine = line;
+      }
+    }
+    prev = t;
+  }
+  return found;
+}
+
+/**
+ * The calls one statement throws away, judged from its joined tokens.
+ */
+function discardedIn({ toks, calls }) {
+  if (calls.length === 0) return [];
+  // `let _x = ...`, `let mut _x: T = ...` and `_ = ...` discard the value: strip the prefix.
+  const body = toks.join(' ').replace(/(?:^let (?:mut )?_\w*(?: : [^=]*)?|(?<!: )\b_) = /g, '');
+  // Any other lone `=` keeps the value, as does a statement that starts with `return` or `break`, or `return if` / `break if`.
+  if (/(?:^| )=(?: |$)|^(?:return|break)\b|\b(?:return|break) if\b/.test(body)) return [];
+  // Branches of `if ... else` are judged apart; an exit silences its branch, and `.` after a call uses its result.
+  return body.split(/ ?\belse\b ?/)
+    .filter((branch) => !/\b(?:abort|return|break|continue)\b|[({\[]!/.test(branch))
+    .flatMap((branch) => [...branch.matchAll(/@(\d+) \(!?\)(?! \.)/g)].map((c) => calls[Number(c[1])]));
+}
 
 /**
  * @param {string} source
@@ -67,12 +138,12 @@ const SAFE_CONTEXTS = [
 export function check(source, filename) {
   const findings = [];
   const lines = source.split('\n');
+  const discarded = discardedCalls(source);
 
   let skipNextItem = false;
   let inTestModule = false;
   let inTestFun = false;
   let testBraceDepth = 0;
-  let moduleBraceDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -126,53 +197,16 @@ export function check(source, filename) {
       continue;
     }
 
-    // strip trailing // comment before matching
-    const stripped = trimmed.replace(/\/\/.*$/, '').trim();
+    const callName = discarded.get(i + 1);
+    if (callName === undefined) continue;
 
-    // join multiline statements: if this line has auth pattern but no ;
-    // look ahead to accumulate the full statement
-    let fullStmt = stripped;
-    if (AUTH_PATTERNS.some(p => p.test(stripped)) && !stripped.endsWith(';') && !stripped.endsWith(');')) {
-      for (let j = i + 1; j < lines.length && j < i + 5; j++) {
-        const cont = lines[j].trim().replace(/\/\/.*$/, '').trim();
-        fullStmt += ' ' + cont;
-        if (cont.endsWith(';') || cont.endsWith(');')) break;
-      }
-    }
-
-    const isAuthCall = AUTH_PATTERNS.some(p => p.test(fullStmt));
-    if (!isAuthCall) continue;
-
-    const isSafe = SAFE_CONTEXTS.some(p => p.test(fullStmt));
-    if (isSafe) continue;
-
-    // check previous line for multi-line assert!/if
-    const prevLine = (i > 0 ? lines[i - 1].trim() : '');
-    if (/assert!\s*\(\s*$/.test(prevLine)) continue;
-    if (/if\s*\(\s*$/.test(prevLine)) continue;
-
-    if (fullStmt.endsWith(';') || fullStmt.endsWith(');')) {
-      // The discarded call's NAME, for the message only. Unanchored `\w+`
-      // was O(n^2) here too: legal receiver syntax puts a long identifier
-      // BEFORE the call (`<40,000-char ident>.has(x);`), so the leading
-      // `\w+` ran O(n) from every start offset (measured 123 / 473 / 1777
-      // ms at 10k / 20k / 40k chars, x4 per doubling). Anchoring the start
-      // to a word-run boundary (`(?<!\w)`) tries each run once, and it
-      // captures the same whole name the unbounded form did -- so the
-      // message names a >128-character module in full instead of a
-      // trailing slice of it. The finding itself never depends on this
-      // lookup.
-      const callMatch = trimmed.match(/((?<!\w)\w+(?:::\w+)?)\s*\(/);
-      const fnName = callMatch ? callMatch[1] : 'call';
-
-      findings.push({
-        rule: RULE_ID,
-        severity: SEVERITY,
-        file: filename,
-        line: i + 1,
-        message: `${TITLE}: \`${fnName}()\` returns bool but result is discarded — wrap in assert!() to enforce the check`,
-      });
-    }
+    findings.push({
+      rule: RULE_ID,
+      severity: SEVERITY,
+      file: filename,
+      line: i + 1,
+      message: `${TITLE}: \`${callName}()\` returns bool but result is discarded — wrap in assert!() to enforce the check`,
+    });
   }
 
   return findings;
